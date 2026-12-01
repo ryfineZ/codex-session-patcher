@@ -4,11 +4,13 @@ OpenCode SQLite 适配器
 
 将 OpenCode 的 SQLite 数据库转换为管道可处理的 dict 格式。
 
-OpenCode schema:
+OpenCode 旧版 schema:
 - session: id, project_id, title, directory, time_created, time_updated, ...
 - message: id, session_id, data(JSON: {role, time, modelID, ...})
 - part: id, message_id, session_id, data(JSON: {type, text, ...})
   Part types: text, reasoning, tool, step-start, step-finish, file
+
+v2 扫描读取 session_v2、session_message 和可选的 session_part。
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import logging
 import os
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..file_ops import require_regular_or_missing, reserve_unique_backup_path
@@ -40,23 +43,32 @@ class OpenCodeDBAdapter:
             raise FileNotFoundError(f"OpenCode 数据库不存在: {self.db_path}")
 
         if readonly:
-            uri = f"file:{self.db_path}?mode=ro"
+            uri = Path(self.db_path).absolute().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True)
         else:
             conn = sqlite3.connect(self.db_path)
-            conn.execute("PRAGMA journal_mode=WAL")
 
         conn.row_factory = sqlite3.Row
         return conn
+
+    @staticmethod
+    def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone() is not None
 
     def list_sessions(self) -> list[dict]:
         """列出所有会话，返回与 SessionInfo 兼容的信息列表"""
         conn = self._connect(readonly=True)
         try:
-            cursor = conn.execute("""
+            table = "session_v2" if self._has_table(conn, "session_v2") else "session"
+            if table == "session" and not self._has_table(conn, table):
+                logger.warning("跳过缺少 OpenCode 会话表的数据库: %s", self.db_path)
+                return []
+            cursor = conn.execute(f"""
                 SELECT s.id, s.title, s.directory, s.time_created, s.time_updated,
                        s.project_id, p.name as project_name, p.worktree
-                FROM session s
+                FROM {table} s
                 LEFT JOIN project p ON s.project_id = p.id
                 ORDER BY s.time_updated DESC
             """)
@@ -85,6 +97,41 @@ class OpenCodeDBAdapter:
         finally:
             conn.close()
 
+    def _load_v2_messages(self, conn: sqlite3.Connection, session_id: str) -> list[dict]:
+        # 同一条助手消息可以同时包含按 ordinal 排序的片段和后续追加的内联内容。
+        parts_by_message = {}
+        if self._has_table(conn, "session_part"):
+            for row in conn.execute("""
+                SELECT message_id, type, data FROM session_part
+                WHERE session_id = ? ORDER BY message_id, ordinal
+            """, (session_id,)):
+                part = json.loads(row["data"])
+                part["type"] = row["type"]
+                parts_by_message.setdefault(row["message_id"], []).append(part)
+
+        messages = []
+        for row in conn.execute("""
+            SELECT id, type, data FROM session_message
+            WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq
+        """, (session_id,)):
+            data = json.loads(row["data"])
+            role = row["type"]
+            if role == "user":
+                content = [{"type": "text", "text": data.get("text", "")}]
+            else:
+                parts = parts_by_message.get(row["id"], []) + (data.get("content") or [])
+                content = [
+                    {**part, "type": "thinking"} if part["type"] == "reasoning" else part
+                    for part in parts
+                ]
+            messages.append({
+                "type": role,
+                "message": {"role": role, "content": content},
+                "_oc_msg_id": row["id"],
+                "_oc_session_id": session_id,
+            })
+        return messages
+
     def load_session_messages(self, session_id: str) -> list[dict]:
         """加载会话的所有消息和 parts，转换为管道可处理的 dict 列表。
 
@@ -107,6 +154,9 @@ class OpenCodeDBAdapter:
         """
         conn = self._connect(readonly=True)
         try:
+            if self._has_table(conn, "session_v2"):
+                conn.execute("BEGIN")
+                return self._load_v2_messages(conn, session_id)
             # 获取消息
             msg_cursor = conn.execute("""
                 SELECT id, data, time_created FROM message
@@ -182,6 +232,9 @@ class OpenCodeDBAdapter:
         conn = self._connect(readonly=False)
         updated_count = 0
         try:
+            if self._has_table(conn, "session_v2"):
+                raise ValueError("OpenCode v2 会话目前仅支持只读扫描")
+            conn.execute("PRAGMA journal_mode=WAL")
             for msg in messages:
                 if msg.get('type') != 'assistant':
                     continue
@@ -305,6 +358,7 @@ class OpenCodeDBAdapter:
 
             destination = self._connect(readonly=False)
             try:
+                destination.execute("PRAGMA journal_mode=WAL")
                 source.backup(destination)
                 destination.commit()
                 result = destination.execute("PRAGMA integrity_check").fetchone()
@@ -344,6 +398,12 @@ class OpenCodeDBAdapter:
         """获取会话的消息数量"""
         conn = self._connect(readonly=True)
         try:
+            if self._has_table(conn, "session_v2"):
+                return conn.execute(
+                    "SELECT COUNT(*) FROM session_message "
+                    "WHERE session_id = ? AND type IN ('user', 'assistant')",
+                    (session_id,),
+                ).fetchone()[0]
             cursor = conn.execute(
                 "SELECT COUNT(*) FROM message WHERE session_id = ?",
                 (session_id,)
